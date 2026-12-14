@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude.ai Usage & Context Overlay (DOM Sync v2.2)
 // @namespace    https://github.com/wojtulab/claude-code-usage
-// @version      2.12.28
+// @version      2.12.29
 // @description  Monitor Claude.ai 1M context and 5h/7d usage limits, sound/browser alerts before & after reset or response completion, and auto-click "Try again".
 // @homepageURL  https://github.com/wojtulab/claude-code-usage
 // @supportURL   https://github.com/wojtulab/claude-code-usage/issues
@@ -37,7 +37,7 @@
   })();
   // end R11 storage shim
 
-  const VERSION = '2.12.28';
+  const VERSION = '2.12.29';
   const TICK_INTERVAL_MS = 1000;             // Countdown, alerts, and button checks every 1s
 
   const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } }; // blocked storage must not stop the script
@@ -1599,7 +1599,30 @@
     }
   }
 
-  // Anchor default position to the left side of Claude's model selector bar (chin row).
+  // Mini mode: leftmost button of the prompt box's right-hand toolbar group (mic/send), below the editor nearest above the model selector.
+  // ponytail: no claude.ai/code-specific selectors (unknown, they change); null = no prompt box, caller falls back to the model bar.
+  function findComposerRightBtn(br) {
+    let ed = null;
+    for (const c of document.querySelectorAll('[contenteditable]:not([contenteditable="false"]), textarea')) {
+      if (c.closest('[id^="claude-usage-overlay"]')) continue;
+      const r = c.getBoundingClientRect();
+      if (!r.width || !r.height || r.bottom > br.top + 2 || r.right < br.left || r.left > br.right) continue;
+      if (!ed || r.bottom > ed.r.bottom) ed = { c, r };
+    }
+    if (!ed) return null;
+    for (let p = ed.c.parentElement, i = 0; p && i < 8; p = p.parentElement, i++) {
+      const pr = p.getBoundingClientRect(), mid = (pr.left + pr.right) / 2;
+      let best = null;
+      for (const b of p.querySelectorAll('button')) {
+        const r = b.getBoundingClientRect();
+        if (r.width && r.height && r.top >= ed.r.bottom - 4 && (r.left + r.right) / 2 > mid && (!best || r.left < best.left)) best = r;
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  // Anchor default position: mini = inside the prompt box left of mic/send; expanded = left side of the model selector bar (chin row).
   function findModelBarPos(el) {
     let btn = null;
     for (const cand of document.querySelectorAll('[data-testid="epitaxy-cds-model-selector"], button[data-cds="ModelSelector"]')) {
@@ -1612,6 +1635,10 @@
     const row = (trailing && trailing.parentElement) || btn.closest('.justify-between') || btn.parentElement;
     const rr = row ? row.getBoundingClientRect() : null;
     const oh = el.offsetHeight || 28;
+    if (cfg.minimized) {
+      const ar = findComposerRightBtn(br), x = ar ? ar.left - 8 - (el.offsetWidth || 200) : -1;
+      if (x >= 0) return { x, y: ar.top + (ar.height - oh) / 2 };
+    }
     const padL = row ? (parseFloat(getComputedStyle(row).paddingLeft) || 0) : 0;
     const x = (rr && rr.width > br.width + 20) ? (rr.left + padL) : 16;
     const y = cfg.minimized ? (br.top + (br.height - oh) / 2) : (br.bottom - oh);
@@ -1625,7 +1652,7 @@
     document.head.appendChild(st);
 
     const defPos = { left: el.style.left, top: el.style.top, right: el.style.right, bottom: el.style.bottom };
-    let userDragged = false, docked = false, drag = null, moved = false;
+    let userDragged = false, docked = false, drag = null, moved = false, userPos = null; // userPos = dragged/saved top-left, never the clamped one
     function place(x, y) {
       x = Math.max(0, Math.min(Math.round(x), Math.max(0, window.innerWidth - el.offsetWidth)));
       y = Math.max(0, Math.min(Math.round(y), Math.max(0, window.innerHeight - el.offsetHeight)));
@@ -1635,7 +1662,7 @@
     function loadSavedPos() {
       try {
         const p = JSON.parse(localStorage.getItem(key));
-        if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) { place(p.x, p.y); return true; }
+        if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) { userPos = { x: p.x, y: p.y }; place(p.x, p.y); return true; }
       } catch (e) {}
       return false;
     }
@@ -1653,10 +1680,12 @@
       if (cfg.dockModelBar) { userDragged = false; syncPos(); }
       else { docked = false; if (!userDragged && !loadSavedPos()) Object.assign(el.style, defPos); }
     };
-    el._resetPos = () => { try { localStorage.removeItem(key); } catch (e) {} userDragged = false; docked = false; Object.assign(el.style, defPos); syncPos(); };
+    el._resetPos = () => { try { localStorage.removeItem(key); } catch (e) {} userDragged = false; docked = false; userPos = null; Object.assign(el.style, defPos); syncPos(); };
+    // Expanding near the bottom edge clamps the box upwards; minimizing must return to userPos, not keep the clamped spot.
     el._clampPos = () => {
       if (cfg.dockModelBar && !userDragged && syncPos()) return;
-      if (el.style.left && el.style.left !== 'auto') place(el.offsetLeft, el.offsetTop);
+      if (userPos && (userDragged || !cfg.dockModelBar)) place(userPos.x, userPos.y);
+      else if (el.style.left && el.style.left !== 'auto') place(el.offsetLeft, el.offsetTop);
     };
     if (cfg.dockModelBar) { syncPos(); requestAnimationFrame(syncPos); }
     else { loadSavedPos(); }
@@ -1676,8 +1705,8 @@
     });
     el.addEventListener('pointerup', () => {
       if (drag && moved) {
-        userDragged = true; docked = false;
-        try { localStorage.setItem(key, JSON.stringify({ x: el.offsetLeft, y: el.offsetTop })); } catch (e) {}
+        userDragged = true; docked = false; userPos = { x: el.offsetLeft, y: el.offsetTop };
+        try { localStorage.setItem(key, JSON.stringify(userPos)); } catch (e) {}
       }
       drag = null;
     });
@@ -1685,7 +1714,7 @@
     el.addEventListener('click', (e) => {
       if (moved) { e.stopImmediatePropagation(); moved = false; }
     }, true);
-    window.addEventListener('resize', () => { if (cfg.dockModelBar && !userDragged) syncPos(); else if (el.style.left && el.style.left !== 'auto') place(el.offsetLeft, el.offsetTop); });
+    window.addEventListener('resize', () => el._clampPos());
     setInterval(() => { if (!document.hidden && cfg.dockModelBar && !userDragged) syncPos(); }, 500);
   }
 
